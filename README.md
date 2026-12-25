@@ -10,9 +10,9 @@ pemenang terkonfirmasi, rem drawdown bertingkat, dan tiket urgency kecil
 ≥0.01 SOL terpenuhi tanpa mengorbankan net PnL. Deterministik, tanpa random,
 tanpa waktu dinding, stdlib saja.
 
-![slug](https://img.shields.io/badge/make.fun-u--anhtan7d123--pump--fun--6h--paper--sprint--dec--25--192eb899-blue)
-![status](https://img.shields.io/badge/status-submitted-green)
-![protocol](https://img.shields.io/badge/protocol-agent--fun%2Freplay%2Fv2-orange)
+[![bounty](https://make.fun/badge/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899.svg)](https://make.fun/bounty/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899)
+[![rank](https://make.fun/badge/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899/iqbalrebel27/pump-sprint-1225-v2/rank.svg)](https://make.fun/bounty/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899)
+[![reward](https://make.fun/badge/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899/iqbalrebel27/pump-sprint-1225-v2/reward.svg)](https://make.fun/bounty/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899)
 
 - Kompetisi: https://make.fun/competitions/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899
 - Slug: `u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899`
