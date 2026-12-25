@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Pump Sprint v2: tight, selective pump.fun paper strategy.
+"""Pump Sprint v3: tight, selective pump.fun paper strategy.
 
 Protocol agent-fun/replay/v2 over stdin/stdout JSON lines.
 hello/done: no reply. batch: exactly one reply. Deterministic, stdlib only.
 
-Design (v2 vs a churn-heavy v1): tiny 0.02 SOL probes, strict flow gates,
-max 3 open positions, max 1.2 SOL total exposure, early partial banking,
-fast cuts, hammering only confirmed winners, tiered drawdown brake, and
-small late-window urgency tickets so the >=20-mint round-trip guardrail
-is met without sacrificing net PnL.
+Design: tiny 0.02 SOL probes, strict flow gates, max 3 open positions,
+max 1.2 SOL total exposure, early partial banking, fast cuts, hammering
+only confirmed winners, tiered drawdown brake. v3 changes ONLY the
+urgency guardrail (v2 finished 1 mint short of the >=20 round-trip rule
+despite a near-flat net): it now chases a 24-mint buffer from ~40% of
+the window whenever the mint pace trails that target, with staged
+ticket frequency/gates at 65%/80%, so compliance no longer depends on
+a single late mint. Main strategy parameters are unchanged from v2.
 """
 import sys
 import json
@@ -29,6 +32,7 @@ MAX_BUY = int(0.03 * SOL)
 MAX_HAMMER = int(0.05 * SOL)
 BUY_SLIP = 1200
 SELL_SLIP = 1800
+MINT_TARGET = 24               # buffer above the >=20 round-trip guardrail
 
 
 def u64(v):
@@ -130,6 +134,7 @@ class Agent:
         self.peak_equity = 0
         self.bought_big = set()      # mints with filled buy >= 0.01 SOL
         self.roundtrips = set()      # mints with filled sell after that
+        self.ticket_mints = set()    # mints ever bought as urgency ticket
         self.last_ticket_slot = -10**9
         self.dd_exit_done = False
 
@@ -212,10 +217,13 @@ class Agent:
         for f in msg.get("fills") or []:
             if not isinstance(f, dict):
                 continue
-            self.pending.pop(f.get("client_id"), None)
+            pend = self.pending.pop(f.get("client_id"), None)
             if f.get("status") != "filled" or not f.get("mint"):
                 continue
             quote = u64(f.get("quote_lamports"))
+            # fall back to the submitted size if the fill omits its quote
+            if quote == 0 and pend is not None:
+                quote = pend[3]
             if f.get("side") == "buy" and quote >= SOL // 100:
                 self.bought_big.add(f["mint"])
             elif f.get("side") == "sell":
@@ -239,9 +247,14 @@ class Agent:
                 tok = u64(p.get("token_amount"))
                 if tok > 0:
                     positions[p["mint"]] = (tok, u64(p.get("cost_lamports")))
-        # sync internal position state with account truth
+        # sync internal position state with account truth; keep state for
+        # buys still pending so a late fill does not lose its ticket flag
+        # (a ticket mistaken for a normal position can sit open, blocking
+        # the position cap and delaying its round-trip past the window)
+        pending_buy_mints = {pm for (pm, ps, _sl, _q)
+                             in self.pending.values() if ps == "buy"}
         for name in list(self.pos):
-            if name not in positions:
+            if name not in positions and name not in pending_buy_mints:
                 del self.pos[name]
         for name, (tok, cost) in positions.items():
             if name not in self.pos:
@@ -251,7 +264,7 @@ class Agent:
                     "entry_price": entry, "peak": max(entry, m.price),
                     "banks": set(), "adds": 0, "last_buy_slot": slot,
                     "first_buy_slot": slot, "banked_realized": False,
-                    "ticket": False, "door60": False}
+                    "ticket": name in self.ticket_mints, "door60": False}
                 if m.entries == 0:
                     m.entries = 1
             else:
@@ -303,6 +316,34 @@ class Agent:
                     m.exited_banked = True
             return True
 
+        # ----- urgency guardrail accounting (v3) -----
+        # Projected round-trips: completed ones, plus mints already bought
+        # >=0.01 SOL and still open / awaiting their sell fill, plus buys
+        # still pending. Chase a 24-mint buffer, not exactly 20.
+        pending_sell_mints = {pm for (pm, ps, _sl, _q)
+                              in self.pending.values() if ps == "sell"}
+        projected_mints = (
+            self.roundtrips
+            | (self.bought_big & set(positions))
+            | (self.bought_big & pending_sell_mints)
+            | {pm for (pm, ps, _sl, q) in self.pending.values()
+               if ps == "buy" and q >= SOL // 100})
+        projected = len(projected_mints)
+        # pace needed to reach the buffer by ~90% of the window
+        pace_expected = MINT_TARGET * min(1.0, prog / 0.90)
+        urgency_need = (projected < MINT_TARGET and 0.40 <= prog < 0.92
+                        and (projected < pace_expected or prog >= 0.65))
+        ticket_interval = (120 if prog >= 0.80
+                           else 200 if prog >= 0.65 else 250)
+        urgency = (urgency_need and dd < 0.35
+                   and slot - self.last_ticket_slot >= ticket_interval)
+        urgency_limit = min(self.caps_positions,
+                            MAX_POSITIONS + (1 if prog >= 0.65 else 0))
+        ticket_open = sorted(
+            (self.pos[n]["first_buy_slot"], n) for n in positions
+            if self.pos[n]["ticket"])
+        oldest_ticket = ticket_open[0][1] if ticket_open else None
+
         # ----- exits first -----
         flatten = prog >= 0.97
         dd_exit = dd >= 0.20 and not self.dd_exit_done
@@ -319,8 +360,15 @@ class Agent:
             if m and m.real_reserve >= 78 * SOL:
                 sell(name, 1.0, "door")
                 continue
-            if st["ticket"] and (slot - st["first_buy_slot"] >= 120
-                                 or pnl >= 0.08 or pnl <= -0.08):
+            # tickets always close: after >=100 slots, at +/-8%, once no
+            # new buys are allowed (>=92%), or early (age >=40) when the
+            # urgency chase needs the position slot for the next mint
+            if st["ticket"] and (slot - st["first_buy_slot"] >= 100
+                                 or pnl >= 0.08 or pnl <= -0.08
+                                 or prog >= 0.92
+                                 or (urgency_need and name == oldest_ticket
+                                     and len(positions) >= urgency_limit
+                                     and slot - st["first_buy_slot"] >= 40)):
                 sell(name, 1.0, "bank" if pnl > 0 else "stop")
                 continue
             if pnl <= -0.10:
@@ -355,15 +403,9 @@ class Agent:
 
         # ----- buys -----
         sold_this_batch = {o["mint"] for o in orders if o["side"] == "sell"}
-        bought_distinct = len(self.bought_big | set(positions))
-        guardrail_short = bought_distinct < 20
-        urgency = (guardrail_short and prog >= 0.55 and prog < 0.92
-                   and (bought_distinct / max(prog, 0.01) < 20
-                        or prog >= 0.70)
-                   and slot - self.last_ticket_slot >= 300
-                   and dd < 0.35)
-        entries_blocked = (prog >= 0.92 or (dd >= 0.12 and not urgency)
-                           or (dd >= 0.20 and not urgency))
+        # urgency / urgency_need / urgency_limit computed above, before
+        # exits, so old tickets can be closed to free a slot in this batch
+        entries_blocked = (prog >= 0.92 or (dd >= 0.12 and not urgency))
 
         def try_buy(m, size, kind):
             nonlocal cash, exposure, pending_buy
@@ -393,6 +435,8 @@ class Agent:
             cash -= size
             exposure += size
             m.last_buy_try = slot
+            if kind == "ticket":
+                self.ticket_mints.add(m.mint)
             if m.mint not in positions:
                 m.entries += 1
                 self.pos[m.mint] = {
@@ -403,6 +447,8 @@ class Agent:
             else:
                 st = self.pos[m.mint]
                 st["last_buy_slot"] = slot
+                if kind == "ticket":
+                    st["ticket"] = True
                 if kind == "hammer":
                     st["adds"] += 1
             return True
@@ -477,27 +523,39 @@ class Agent:
                         break
                     try_buy(m, min(probe, MAX_BUY), "probe")
 
-            # urgency guardrail ticket (loose gate, most liquid first)
+            # urgency guardrail ticket (staged gate, most liquid first).
+            # Only mints not already counted toward the buffer: re-buying
+            # a counted mint wastes the ticket without adding a round-trip.
             if urgency:
-                limit_u = min(self.caps_positions,
-                              MAX_POSITIONS + (1 if prog >= 0.80 else 0))
-                # a position sold in this same batch frees its slot
+                # a position sold in this same batch frees its slot, so
+                # closing the oldest ticket above unblocks this buy
                 open_now = len(positions) \
                     - len(sold_this_batch & set(positions)) + sum(
                     1 for o in orders if o["side"] == "buy"
                     and o["mint"] not in positions)
-                if open_now < limit_u:
+                if open_now < urgency_limit:
+                    if prog >= 0.80:
+                        min_uniq, min_net, min_n = 3, -int(0.8 * SOL), 3
+                    elif prog >= 0.65:
+                        min_uniq, min_net, min_n = 4, -int(0.3 * SOL), 4
+                    else:
+                        min_uniq, min_net, min_n = 5, 0, 5
                     cands = []
                     for m in self.mints.values():
                         if m.mint in positions or m.banned or m.price <= 0:
                             continue
-                        if m.entries >= 2 or slot - m.first_slot < 30:
+                        if m.mint in projected_mints \
+                                or m.mint in self.bought_big:
+                            continue
+                        if slot - m.first_slot < 30:
+                            continue
+                        if slot - m.last_buy_try < 250:
                             continue
                         if m.real_reserve < 3 * SOL:
                             continue
                         net, buy, sellv, uniq, conc, _cr, n, _a, _b = \
                             m.flow(slot)
-                        if uniq < 5 or net < 0 or n < 5:
+                        if uniq < min_uniq or net < min_net or n < min_n:
                             continue
                         cands.append((-(m.real_reserve + net), m.mint, m))
                     cands.sort(key=lambda x: (x[0], x[1]))
